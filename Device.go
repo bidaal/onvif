@@ -189,7 +189,41 @@ func NewDevice(params DeviceParams) (*Device, error) {
 	}
 
 	dev.getSupportedServices(resp)
+	resp.Body.Close()
+	dev.resolveServices()
 	return dev, nil
+}
+
+func (dev *Device) resolveServices() {
+	resp, err := dev.CallMethod(device.GetServices{IncludeCapability: false})
+	if err != nil || resp == nil {
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+
+	data, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		return
+	}
+
+	var env struct {
+		Body struct {
+			GetServicesResponse device.GetServicesResponse `xml:"GetServicesResponse"`
+		} `xml:"Body"`
+	}
+	if xml.Unmarshal(data, &env) != nil {
+		return
+	}
+
+	for _, svc := range env.Body.GetServicesResponse.Service {
+		if string(svc.Namespace) == Xlmns["tr2"] && svc.XAddr != "" {
+			dev.addEndpoint(Media2WebService, string(svc.XAddr))
+		}
+	}
 }
 
 func (dev *Device) addEndpoint(Key, Value string) {
@@ -286,11 +320,8 @@ func (dev Device) callMethodDo(endpoint string, method interface{}) (*http.Respo
 	}
 
 	servResp, err := networking.SendSoap(dev.params.HttpClient, endpoint, soap.String())
-	if err != nil {
-		// Close server response body to reuse the connection
-		if servResp != nil {
-			servResp.Body.Close()
-		}
+	if err != nil && servResp != nil && servResp.StatusCode == http.StatusUnauthorized {
+		servResp.Body.Close()
 		servResp, err = networking.SendSoapWithDigest(dev.params.HttpClient, endpoint, soap.String(), dev.params.Username, dev.params.Password)
 	}
 
@@ -347,11 +378,8 @@ func (dev Device) SendSoap(endpoint string, xmlRequestBody string) (*http.Respon
 	}
 
 	servResp, err := networking.SendSoap(dev.params.HttpClient, endpoint, soap.String())
-	if err != nil {
-		// Close server response body to reuse the connection
-		if servResp != nil {
-			servResp.Body.Close()
-		}
+	if err != nil && servResp != nil && servResp.StatusCode == http.StatusUnauthorized {
+		servResp.Body.Close()
 		servResp, err = networking.SendSoapWithDigest(dev.params.HttpClient, endpoint, soap.String(), dev.params.Username, dev.params.Password)
 	}
 
