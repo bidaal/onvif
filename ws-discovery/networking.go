@@ -64,12 +64,19 @@ func DevicesFromProbeResponses(probeResponses []string) ([]onvif.Device, error) 
 		for _, probeMatch := range probeMatches {
 			var xaddr string
 			if address := probeMatch.FindElement("./XAddrs"); address != nil {
-				u, err := url.Parse(address.Text())
+				fields := strings.Fields(address.Text())
+				if len(fields) == 0 {
+					continue
+				}
+				u, err := url.Parse(fields[0])
 				if err != nil {
 					// TODO: Add logger for fmt.Printf("Invalid XAddrs: %s\n", address.Text())
 					continue
 				}
 				xaddr = u.Host
+				if strings.EqualFold(u.Scheme, "https") && u.Port() == "" && u.Hostname() != "" {
+					xaddr = net.JoinHostPort(u.Hostname(), "443")
+				}
 			}
 			if _, dupe := xaddrSet[xaddr]; dupe {
 				// TODO: Add logger for fmt.Printf("Skipping duplicate XAddr: %s\n", xaddr)
@@ -85,6 +92,7 @@ func DevicesFromProbeResponses(probeResponses []string) ([]onvif.Device, error) 
 			dev, err := onvif.NewDevice(onvif.DeviceParams{
 				Xaddr:              xaddr,
 				EndpointRefAddress: endpointRefAddress,
+				InsecureSkipVerify: true,
 				HttpClient: &http.Client{
 					Timeout: 2 * time.Second,
 				},

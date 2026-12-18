@@ -2,16 +2,19 @@ package onvif
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io/ioutil"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bidaal/onvif/networking"
 	"github.com/bidaal/onvif/xsd/onvif"
@@ -91,6 +94,8 @@ type Device struct {
 	endpoints    map[string]string
 	info         DeviceInfo
 	digestClient *DigestClient
+	scheme       string
+	host         string
 }
 
 type DeviceParams struct {
@@ -100,6 +105,7 @@ type DeviceParams struct {
 	Password           string
 	HttpClient         *http.Client
 	AuthMode           string
+	InsecureSkipVerify bool
 }
 
 // GetServices return available endpoints
@@ -168,30 +174,152 @@ func (dev *Device) getSupportedServices(resp *http.Response) {
 	}
 }
 
+func parseXaddr(raw string) (explicitScheme, host, devicePath string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", "", errors.New("Xaddr cannot be empty")
+	}
+
+	if strings.Contains(trimmed, "://") {
+		u, parseErr := url.Parse(trimmed)
+		if parseErr != nil {
+			return "", "", "", fmt.Errorf("invalid Xaddr %q: %w", raw, parseErr)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return "", "", "", fmt.Errorf("unsupported Xaddr scheme %q", u.Scheme)
+		}
+		if u.Host == "" {
+			return "", "", "", fmt.Errorf("invalid Xaddr %q: missing host", raw)
+		}
+		path := u.Path
+		if path == "" || path == "/" {
+			path = "/onvif/device_service"
+		}
+		return scheme, u.Host, path, nil
+	}
+
+	// Support bare IPv6 literals like "::1".
+	if ip := net.ParseIP(trimmed); ip != nil && strings.Contains(trimmed, ":") {
+		trimmed = "[" + trimmed + "]"
+	}
+
+	u, parseErr := url.Parse("http://" + trimmed)
+	if parseErr != nil || u.Host == "" {
+		return "", "", "", fmt.Errorf("invalid Xaddr %q", raw)
+	}
+	path := u.Path
+	if path == "" || path == "/" {
+		path = "/onvif/device_service"
+	}
+	return "", u.Host, path, nil
+}
+
+func candidateSchemes(explicitScheme, host string) []string {
+	if explicitScheme != "" {
+		return []string{explicitScheme}
+	}
+	if _, port, err := net.SplitHostPort(host); err == nil {
+		switch port {
+		case "443", "8443":
+			return []string{"https", "http"}
+		case "80":
+			return []string{"http"}
+		}
+	}
+	return []string{"http", "https"}
+}
+
+func cloneTransportWithTLS(base http.RoundTripper, insecureSkipVerify bool) http.RoundTripper {
+	var tr *http.Transport
+	if base == nil {
+		if def, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = def.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.DialContext = (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+	} else if t, ok := base.(*http.Transport); ok {
+		tr = t.Clone()
+	} else {
+		return base
+	}
+
+	if insecureSkipVerify {
+		var tlsCfg *tls.Config
+		if tr.TLSClientConfig != nil {
+			tlsCfg = tr.TLSClientConfig.Clone()
+		} else {
+			tlsCfg = &tls.Config{}
+		}
+		tlsCfg.InsecureSkipVerify = true
+		tr.TLSClientConfig = tlsCfg
+	}
+	return tr
+}
+
+func buildHTTPClient(base *http.Client, insecureSkipVerify bool) *http.Client {
+	if base == nil {
+		return &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: cloneTransportWithTLS(nil, insecureSkipVerify),
+		}
+	}
+	clientCopy := *base
+	if insecureSkipVerify {
+		clientCopy.Transport = cloneTransportWithTLS(base.Transport, true)
+	}
+	return &clientCopy
+}
+
 // NewDevice function construct a ONVIF Device entity
 func NewDevice(params DeviceParams) (*Device, error) {
+	explicitScheme, host, devicePath, err := parseXaddr(params.Xaddr)
+	if err != nil {
+		return nil, err
+	}
+
 	dev := new(Device)
 	dev.params = params
-	dev.endpoints = make(map[string]string)
-	dev.addEndpoint("Device", "http://"+dev.params.Xaddr+"/onvif/device_service")
-
-	if dev.params.HttpClient == nil {
-		dev.params.HttpClient = new(http.Client)
-	}
+	dev.host = host
+	dev.params.HttpClient = buildHTTPClient(params.HttpClient, params.InsecureSkipVerify)
 	dev.digestClient = NewDigestClient(dev.params.HttpClient, dev.params.Username, dev.params.Password)
 
 	getCapabilities := device.GetCapabilities{Category: []onvif.CapabilityCategory{"All"}}
 
-	resp, err := dev.CallMethod(getCapabilities)
+	var lastErr error
+	for _, scheme := range candidateSchemes(explicitScheme, host) {
+		dev.scheme = scheme
+		dev.endpoints = make(map[string]string)
+		dev.addEndpoint("Device", scheme+"://"+host+devicePath)
 
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return nil, errors.New("camera is not available at " + dev.params.Xaddr + " or it does not support ONVIF services")
+		resp, callErr := dev.CallMethod(getCapabilities)
+		if callErr != nil {
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			lastErr = callErr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+			continue
+		}
+
+		dev.getSupportedServices(resp)
+		resp.Body.Close()
+		dev.resolveServices()
+		return dev, nil
 	}
 
-	dev.getSupportedServices(resp)
-	resp.Body.Close()
-	dev.resolveServices()
-	return dev, nil
+	if lastErr != nil {
+		return nil, fmt.Errorf("camera is not available at %s or it does not support ONVIF services: %w", dev.params.Xaddr, lastErr)
+	}
+	return nil, errors.New("camera is not available at " + dev.params.Xaddr + " or it does not support ONVIF services")
 }
 
 func (dev *Device) resolveServices() {
@@ -231,9 +359,17 @@ func (dev *Device) addEndpoint(Key, Value string) {
 	//make key having ability to handle Mixed Case for Different vendor devcie (e.g. Events EVENTS, events)
 	lowCaseKey := strings.ToLower(Key)
 
-	// Replace host with host from device params.
+	// Replace host and scheme with the active target device host/scheme so custom ports,
+	// NAT/port-forwarding, and HTTPS-only cameras work even when GetCapabilities reports http:// or an internal IP.
 	if u, err := url.Parse(Value); err == nil {
-		u.Host = dev.params.Xaddr
+		if dev.host != "" {
+			u.Host = dev.host
+		} else if dev.params.Xaddr != "" {
+			u.Host = dev.params.Xaddr
+		}
+		if dev.scheme != "" {
+			u.Scheme = dev.scheme
+		}
 		Value = u.String()
 	}
 
